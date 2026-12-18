@@ -954,6 +954,7 @@ function Save-Watch {
             $o = @{ Code = [string]$s.Code }
             if ($s.ContainsKey("Ord")) { $o.Ord = [int]$s.Ord }
             if ($s.ContainsKey("Pin") -and [bool]$s.Pin) { $o.Pin = $true }
+            if ($s.ContainsKey("PinSeq") -and [int]$s.PinSeq -gt 0) { $o.PinSeq = [int]$s.PinSeq }
             $arr += $o
         }
         ConvertTo-Json -InputObject $arr -Compress -Depth 4 | Out-File -FilePath $WatchFile -Encoding utf8 -Force
@@ -977,7 +978,12 @@ function Load-Watch {
                     }
                     $pin = $false
                     if ($it.PSObject.Properties.Name -contains "Pin") { $pin = [bool]$it.Pin }
-                    $list += @{ Code = $cd; Ord = $ord; Pin = $pin }
+                    $pinSeq = 0
+                    if ($it.PSObject.Properties.Name -contains "PinSeq") {
+                        $pn = 0
+                        if ([int]::TryParse([string]$it.PinSeq, [ref]$pn)) { $pinSeq = $pn }
+                    }
+                    $list += @{ Code = $cd; Ord = $ord; Pin = $pin; PinSeq = $pinSeq }
                     $idx++
                 }
             }
@@ -987,23 +993,34 @@ function Load-Watch {
     return $list
 }
 
-# 排序：置顶的股票排最前，其余保持原始添加顺序（Ord 是稳定序号，置顶/取消置顶都不改它）
+# 排序：置顶的股票排最前，置顶内部按「置顶先后」PinSeq 升序（先置顶的永远在前）；
+# 未置顶的按原始添加顺序 Ord；Ord / PinSeq 是稳定序号，取消置顶不改 Ord，重新置顶会拿到新的 PinSeq
 function Sort-Stocks {
     $n = $script:Stocks.Count
     if ($n -le 1) { return }
     $next = 0
+    $maxPin = 0
     foreach ($s in $script:Stocks) {
         if (-not $s.ContainsKey("Ord")) { $s["Ord"] = $next }
+        if ($s.ContainsKey("PinSeq") -and [int]$s.PinSeq -gt $maxPin) { $maxPin = [int]$s.PinSeq }
         $next++
     }
     $rows = @()
     for ($i = 0; $i -lt $n; $i++) {
         $s = $script:Stocks[$i]
         $pr = 1
-        if ($s.ContainsKey("Pin") -and [bool]$s.Pin) { $pr = 0 }
-        $rows += [pscustomobject]@{ S = $s; PR = $pr; Ord = [int]$s["Ord"]; Idx = $i }
+        $seq = 0
+        if ($s.ContainsKey("Pin") -and [bool]$s.Pin) {
+            $pr = 0
+            if (-not $s.ContainsKey("PinSeq") -or [int]$s.PinSeq -le 0) {
+                $maxPin++
+                $s["PinSeq"] = $maxPin
+            }
+            $seq = [int]$s["PinSeq"]
+        }
+        $rows += [pscustomobject]@{ S = $s; PR = $pr; Seq = $seq; Ord = [int]$s["Ord"]; Idx = $i }
     }
-    $script:Stocks = @($rows | Sort-Object PR, Ord, Idx | ForEach-Object { $_.S })
+    $script:Stocks = @($rows | Sort-Object PR, Seq, Ord, Idx | ForEach-Object { $_.S })
 }
 
 # ---------- 输入对话框 ----------
@@ -1151,7 +1168,7 @@ function Add-Stock {
     foreach ($s in $script:Stocks) {
         if ($s.ContainsKey("Ord") -and [int]$s["Ord"] -gt $maxOrd) { $maxOrd = [int]$s["Ord"] }
     }
-    $script:Stocks = @($script:Stocks) + @(@{ Code = $res.Code; Ord = ($maxOrd + 1); Pin = $false })
+    $script:Stocks = @($script:Stocks) + @(@{ Code = $res.Code; Ord = ($maxOrd + 1); Pin = $false; PinSeq = 0 })
     Save-Watch
     # 列表超过一屏时，新增的这只在最底下；先置一个超大值，Layout-UI 会夹到最后一屏，
     # 这样加完马上就能看见它，不用自己往下滚
@@ -1187,8 +1204,23 @@ function Toggle-Stock-Pin([string]$code) {
         $next++
     }
     if (-not $found) { return }
+    # 置顶时分配新的 PinSeq（取当前最大 +1），先置顶的 PinSeq 更小、始终排在前面；
+    # 取消置顶只清 Pin，回到原来的 Ord 位置，不影响其他已置顶股票的顺序
+    $maxPin = 0
     foreach ($s in $script:Stocks) {
-        if ([string]$s.Code -eq $code) { $s["Pin"] = (-not $cur) }
+        if ($s.ContainsKey("PinSeq") -and [int]$s.PinSeq -gt $maxPin) { $maxPin = [int]$s.PinSeq }
+    }
+    foreach ($s in $script:Stocks) {
+        if ([string]$s.Code -eq $code) {
+            if ($cur) {
+                $s["Pin"] = $false
+                $s["PinSeq"] = 0
+            } else {
+                $s["Pin"] = $true
+                $maxPin++
+                $s["PinSeq"] = $maxPin
+            }
+        }
     }
     Sort-Stocks
     Save-Watch
