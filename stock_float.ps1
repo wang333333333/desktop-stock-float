@@ -46,6 +46,19 @@ public class Rubber {
 '@ -ErrorAction Stop
 } catch { }
 
+# ---------- 窗口置顶（显式 SetWindowPos，切换后立即生效） ----------
+try {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public class WinZ {
+    [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+    public static void Top(IntPtr h)   { SetWindowPos(h, (IntPtr)(-1), 0, 0, 0, 0, 0x0003); }
+    public static void NoTop(IntPtr h) { SetWindowPos(h, (IntPtr)(-2), 0, 0, 0, 0, 0x0003); }
+}
+'@ -ErrorAction Stop
+} catch { }
+
 # ---------- 单例 ----------
 $script:Mutex = New-Object System.Threading.Mutex($false, "Global\FloatQuoteWidget_v1")
 if (-not $script:Mutex.WaitOne(0)) { exit }
@@ -195,6 +208,21 @@ function Get-PriceFont([string]$txt) {
     if ($n -ge 7) { return (Get-Font (13.5 * $s) 'bold') }
     if ($n -ge 6) { return (Get-Font (15 * $s) 'bold') }
     return (Get-Font (17 * $s) 'bold')
+}
+
+# 价格小数位：ETF/LOF/债券等基金类 3 位（沪市 5xxxxx、深市 1xxxxx），个股 2 位
+function Get-PriceDec([string]$code) {
+    if ($code -and $code.Length -ge 6) {
+        $ch = $code.Substring(2, 1)
+        if ($ch -eq '5' -or $ch -eq '1') { return 3 }
+    }
+    return 2
+}
+
+# 按小数位格式化价格（保留千分位，与原 N2 风格一致）
+function Format-Px($v, [int]$dec) {
+    $f = '{0:N' + $dec + '}'
+    try { return ($f -f [double]$v) } catch { return ([string]$v) }
 }
 
 # ---------- 缩放下标（用户缩放 × 系统 DPI） ----------
@@ -507,7 +535,7 @@ $chart.Add_Paint({
 
         # 均价读数放在两个刻度中间，窄窗口挤不下就不画
         if ($lastAvg -gt 0) {
-            $tAvg = "均价 {0:F2}" -f $lastAvg
+            $tAvg = "均价 {0}" -f (Format-Px $lastAvg (Get-PriceDec $code))
             $sm   = $g.MeasureString($tAvg, $fAx)
             $xm   = $lx + (($rx - $lx) - $sm.Width) / 2.0
             if ($xm -gt ($lx + $sl.Width + 4) -and ($xm + $sm.Width) -lt ($rx - $sr2.Width - 4)) {
@@ -923,7 +951,10 @@ function Save-Watch {
     try {
         $arr = @()
         foreach ($s in $script:Stocks) {
-            $arr += @{ Code = [string]$s.Code }
+            $o = @{ Code = [string]$s.Code }
+            if ($s.ContainsKey("Ord")) { $o.Ord = [int]$s.Ord }
+            if ($s.ContainsKey("Pin") -and [bool]$s.Pin) { $o.Pin = $true }
+            $arr += $o
         }
         ConvertTo-Json -InputObject $arr -Compress -Depth 4 | Out-File -FilePath $WatchFile -Encoding utf8 -Force
     } catch { }
@@ -931,6 +962,7 @@ function Save-Watch {
 
 function Load-Watch {
     $list = @()
+    $idx = 0
     if (Test-Path $WatchFile) {
         try {
             $raw = Get-Content $WatchFile -Raw | ConvertFrom-Json
@@ -938,13 +970,40 @@ function Load-Watch {
                 if (-not $it) { continue }
                 $cd = [string]$it.Code
                 if ($cd -match '^(sh|sz|bj)\d{6}$') {
-                    $list += @{ Code = $cd }
+                    $ord = $idx
+                    if ($it.PSObject.Properties.Name -contains "Ord") {
+                        $n = 0
+                        if ([int]::TryParse([string]$it.Ord, [ref]$n)) { $ord = $n }
+                    }
+                    $pin = $false
+                    if ($it.PSObject.Properties.Name -contains "Pin") { $pin = [bool]$it.Pin }
+                    $list += @{ Code = $cd; Ord = $ord; Pin = $pin }
+                    $idx++
                 }
             }
         } catch { }
     }
     # 不内置任何默认自选：第一次打开就是空白卡片，让使用者添加自己的股票
     return $list
+}
+
+# 排序：置顶的股票排最前，其余保持原始添加顺序（Ord 是稳定序号，置顶/取消置顶都不改它）
+function Sort-Stocks {
+    $n = $script:Stocks.Count
+    if ($n -le 1) { return }
+    $next = 0
+    foreach ($s in $script:Stocks) {
+        if (-not $s.ContainsKey("Ord")) { $s["Ord"] = $next }
+        $next++
+    }
+    $rows = @()
+    for ($i = 0; $i -lt $n; $i++) {
+        $s = $script:Stocks[$i]
+        $pr = 1
+        if ($s.ContainsKey("Pin") -and [bool]$s.Pin) { $pr = 0 }
+        $rows += [pscustomobject]@{ S = $s; PR = $pr; Ord = [int]$s["Ord"]; Idx = $i }
+    }
+    $script:Stocks = @($rows | Sort-Object PR, Ord, Idx | ForEach-Object { $_.S })
 }
 
 # ---------- 输入对话框 ----------
@@ -1088,7 +1147,11 @@ function Add-Stock {
     $res = Show-InputDialog -Title "添加自选" -Hint $hint -Default "" -OkText "添加" -Validator $val
     if ($null -eq $res) { return }
 
-    $script:Stocks = @($script:Stocks) + @(@{ Code = $res.Code })
+    $maxOrd = 0
+    foreach ($s in $script:Stocks) {
+        if ($s.ContainsKey("Ord") -and [int]$s["Ord"] -gt $maxOrd) { $maxOrd = [int]$s["Ord"] }
+    }
+    $script:Stocks = @($script:Stocks) + @(@{ Code = $res.Code; Ord = ($maxOrd + 1); Pin = $false })
     Save-Watch
     # 列表超过一屏时，新增的这只在最底下；先置一个超大值，Layout-UI 会夹到最后一屏，
     # 这样加完马上就能看见它，不用自己往下滚
@@ -1110,6 +1173,44 @@ function Remove-Stock([string]$code) {
     Fetch-Quotes -Force
 }
 
+# ---------- 股票置顶（固定在列表第一行） ----------
+function Toggle-Stock-Pin([string]$code) {
+    $found = $false
+    $cur = $false
+    $next = 0
+    foreach ($s in $script:Stocks) {
+        if (-not $s.ContainsKey("Ord")) { $s["Ord"] = $next }
+        if ([string]$s.Code -eq $code) {
+            $found = $true
+            if ($s.ContainsKey("Pin")) { $cur = [bool]$s["Pin"] }
+        }
+        $next++
+    }
+    if (-not $found) { return }
+    foreach ($s in $script:Stocks) {
+        if ([string]$s.Code -eq $code) { $s["Pin"] = (-not $cur) }
+    }
+    Sort-Stocks
+    Save-Watch
+    $script:TopRow = 0
+    Build-Rows
+    Layout-UI
+    Clamp-Bounds
+    Render
+}
+
+# ---------- 置顶开关 ----------
+# 注意：在 Show 之前给 Form.TopMost 赋值只改托管属性，不会真正写入 WS_EX_TOPMOST
+# （实测：Show 后窗口 ex-style 仍为 0xD0000，置顶位 0x8 为 0）。
+# 所以句柄创建后必须显式调用 SetWindowPos 一次，切换时同样走这里。
+function Set-TopMost([bool]$on) {
+    if ($null -eq $script:Form) { return }
+    $script:Form.TopMost = $on
+    try {
+        if ($on) { [WinZ]::Top($script:Form.Handle) } else { [WinZ]::NoTop($script:Form.Handle) }
+    } catch { }
+}
+
 # ---------- 右键菜单 ----------
 function New-Menu([string]$code) {
     $m = New-Object System.Windows.Forms.ContextMenuStrip
@@ -1120,6 +1221,14 @@ function New-Menu([string]$code) {
         $miChart.Tag  = $code
         $miChart.Add_Click({ Toggle-Chart ([string]$this.Tag) })
         [void]$m.Items.Add($miChart)
+
+        $miPin = [System.Windows.Forms.ToolStripMenuItem]::new("置顶到第一行")
+        $miPin.Name = "miPin"
+        $miPin.Tag  = $code
+        $miPin.ShowCheckMargin = $true
+        $miPin.CheckOnClick = $false
+        $miPin.Add_Click({ Toggle-Stock-Pin ([string]$this.Tag) })
+        [void]$m.Items.Add($miPin)
 
         $miDel = [System.Windows.Forms.ToolStripMenuItem]::new("移除该股")
         $miDel.Tag = $code
@@ -1133,10 +1242,13 @@ function New-Menu([string]$code) {
     $miAdd.Add_Click({ Add-Stock })
     [void]$m.Items.Add($miAdd)
 
-    $miTop = [System.Windows.Forms.ToolStripMenuItem]::new("取消置顶")
+    $miTop = [System.Windows.Forms.ToolStripMenuItem]::new("窗口置顶")
+    $miTop.Name = "miTop"
+    $miTop.ShowCheckMargin = $true
+    $miTop.CheckOnClick = $false
     $miTop.Add_Click({
-        $script:Form.TopMost = -not $script:Form.TopMost
-        if ($script:Form.TopMost) { $this.Text = "取消置顶" } else { $this.Text = "窗口置顶" }
+        Set-TopMost ((-not [bool]$script:Form.TopMost))
+        Save-Pos
     })
     [void]$m.Items.Add($miTop)
 
@@ -1236,6 +1348,16 @@ function New-Menu([string]$code) {
             if ($x.Name -eq "miChart") {
                 if ($script:ChartCode -eq [string]$x.Tag) { $x.Text = "收起分时" } else { $x.Text = "查看分时" }
             }
+            elseif ($x.Name -eq "miPin") {
+                $pinNow = $false
+                foreach ($st in $script:Stocks) {
+                    if ([string]$st.Code -eq [string]$x.Tag) {
+                        if ($st.ContainsKey("Pin")) { $pinNow = [bool]$st["Pin"] }
+                    }
+                }
+                $x.Checked = $pinNow
+                $x.Text = $(if ($pinNow) { "取消置顶该股" } else { "置顶到第一行" })
+            }
             elseif ($x.Text -eq "大小") {
                 foreach ($cc in $x.DropDown.Items) { $cc.Checked = ([int]$cc.Tag -eq $curScale) }
             }
@@ -1253,6 +1375,9 @@ function New-Menu([string]$code) {
             }
             elseif ($x.Name -eq "miSpark") {
                 $x.Checked = [bool]$script:ShowSpark
+            }
+            elseif ($x.Name -eq "miTop") {
+                $x.Checked = [bool]$script:Form.TopMost
             }
         }
     })
@@ -1767,6 +1892,7 @@ function Save-Pos {
             Rate  = $(if ($script:RateMode -eq "auto") { "auto" } else { [string]$script:RateMs })
             Rows  = $script:RowsCap
             Spark = [bool]$script:ShowSpark
+            Top   = [bool]$script:Form.TopMost
         }
         $o | ConvertTo-Json -Compress | Out-File -FilePath $PosFile -Encoding ascii -Force
     } catch { }
@@ -1869,6 +1995,7 @@ function Render {
         $d   = $script:State[$def.Code]
         if ($null -eq $d) {
             $u.Name.Text  = $def.Code.Substring(2)
+            if ($def.ContainsKey("Pin") -and [bool]$def["Pin"]) { $u.Name.Text = "★ " + $u.Name.Text }
             $u.Price.Text = "--"
             $u.Price.ForeColor = $c.Sub
             continue
@@ -1881,6 +2008,7 @@ function Render {
             $u.Name.Text = "{0}  {1}" -f $d.Name, $def.Code.Substring(2)
         }
         if ($script:ChartCode -eq $def.Code) { $u.Name.Text = $u.Name.Text + "  ▾" }
+        if ($def.ContainsKey("Pin") -and [bool]$def["Pin"]) { $u.Name.Text = "★ " + $u.Name.Text }
 
         if ($d.Price -le 0) {
             $u.Price.Text = "停牌"
@@ -1897,7 +2025,8 @@ function Render {
             elseif ($chg -lt -0.0001) { $col = $c.Down }
             else { $col = $c.Flat }
 
-            $u.Price.Text = "{0:N2}" -f $d.Price
+            $dec = Get-PriceDec $def.Code
+            $u.Price.Text = (Format-Px $d.Price $dec)
             $u.Price.Font = Get-PriceFont ([string]$u.Price.Text)
             $u.Price.ForeColor = $col
             $sign = ""
@@ -1906,17 +2035,18 @@ function Render {
             $u.Pct.ForeColor = $col
             $dsign = ""
             if ($chg -gt 0) { $dsign = "+" }
-            $u.Delta.Text = "{0}{1:N2}" -f $dsign, $chg
+            $u.Delta.Text = $dsign + (Format-Px $chg $dec)
             $u.Delta.ForeColor = $col
         }
 
         if ($d.Price -le 0) {
             $u.Info.Text = ""
         } else {
+            $decI = Get-PriceDec $def.Code
             if ($script:ShowSpark) {
-                $u.Info.Text = "{0}   今开 {1:N2}   最高 {2:N2}   最低 {3:N2}" -f $def.Code.Substring(2), $d.Open, $d.High, $d.Low
+                $u.Info.Text = "{0}   今开 {1}   最高 {2}   最低 {3}" -f $def.Code.Substring(2), (Format-Px $d.Open $decI), (Format-Px $d.High $decI), (Format-Px $d.Low $decI)
             } else {
-                $u.Info.Text = "今开 {0:N2}   最高 {1:N2}   最低 {2:N2}" -f $d.Open, $d.High, $d.Low
+                $u.Info.Text = "今开 {0}   最高 {1}   最低 {2}" -f (Format-Px $d.Open $decI), (Format-Px $d.High $decI), (Format-Px $d.Low $decI)
             }
             $u.Info.ForeColor = $c.Sub
         }
@@ -2078,6 +2208,8 @@ $form.ContextMenuStrip = New-Menu $null
 $header.ContextMenuStrip = $form.ContextMenuStrip
 $body.ContextMenuStrip = $form.ContextMenuStrip
 $script:ScrollBar.ContextMenuStrip = $form.ContextMenuStrip
+if ($null -ne $script:Chart) { $script:Chart.ContextMenuStrip = $form.ContextMenuStrip }
+$grip.ContextMenuStrip = $form.ContextMenuStrip
 
 # ---------- 读取上次的位置 / 缩放 / 主题 ----------
 $wa = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
@@ -2114,6 +2246,9 @@ if (Test-Path $PosFile) {
         if ($saved.PSObject.Properties.Name -contains "Spark") {
             $script:ShowSpark = [bool]$saved.Spark
         }
+        if ($saved.PSObject.Properties.Name -contains "Top") {
+            $form.TopMost = [bool]$saved.Top
+        }
         # 老配置只有 Cap 布尔值：关着就当自动，开着沿用默认 6 只
         elseif ($saved.PSObject.Properties.Name -contains "Cap") {
             if (-not [bool]$saved.Cap) { $script:RowsCap = 0 } else { $script:RowsCap = 6 }
@@ -2130,6 +2265,7 @@ $form.Opacity = $script:Alpha
 # 必须用 @() 包住：Load-Watch 只返回 1 只时 PowerShell 会把数组解包成单个 hashtable，
 # 那样 $Stocks.Count 会变成 hashtable 的键数（3），Build-Rows 会建出 3 行且前两行为空。
 $script:Stocks = @(Load-Watch)
+Sort-Stocks
 Build-Rows
 Layout-UI
 
@@ -2150,6 +2286,8 @@ Apply-Rate
 
 $form.Add_Shown({
     Set-Theme $script:Theme
+    # Show 之前的 TopMost 不会写入窗口样式，这里句柄已创建，显式补一次
+    Set-TopMost ([bool]$form.TopMost)
     Fetch-Quotes -Force
 })
 
